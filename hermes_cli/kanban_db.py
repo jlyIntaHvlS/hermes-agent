@@ -1209,6 +1209,17 @@ def create_task(
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
                 task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
+                # Finalize-verb successor of a completed/archived card: never
+                # auto-ready. Park in todo for explicit Hermes confirmation.
+                finalize_hold_of = None
+                if task_status == "ready":
+                    from hermes_cli.kanban_finalize_gate import finalize_hold_for_new_task
+                    finalize_hold_of = finalize_hold_for_new_task(
+                        conn, title=title, body=body, parent_ids=parents,
+                        creator_task_id=creator_task_id,
+                    )
+                    if finalize_hold_of:
+                        task_status = "todo"
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
                 if project_obj is not None and workspace_kind == "worktree":
@@ -1267,6 +1278,17 @@ def create_task(
                         task_id,
                         "blocked",
                         {"reason": "initial_status", "status": "blocked", "actor": created_by or "user"},
+                    )
+                if finalize_hold_of:
+                    _append_event(
+                        conn,
+                        task_id,
+                        "finalize_hold",
+                        {
+                            "reason": "completed_lineage_finalize_verb",
+                            "source_task_id": finalize_hold_of,
+                            "status": "todo",
+                        },
                     )
                 if task_status == "todo":
                     # Parked behind an open parent: record why, exactly as
@@ -1992,6 +2014,13 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
+def _finalize_hold_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Completed/archived lineage card id when a finalize-verb card must be held."""
+    from hermes_cli.kanban_finalize_gate import finalize_hold_source
+
+    return finalize_hold_source(conn, task_id)
+
+
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Wake due ``scheduled`` parks, then promote ``todo``/``blocked`` tasks whose
     parents are all done/archived; returns the count. Opens its own IMMEDIATE
@@ -2012,7 +2041,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
         # Before the todo scan so a wake landing in ``todo`` is promoted this call.
         promoted += wake_due_scheduled(conn, int(time.time()))
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
+            "SELECT id, title, body, status, consecutive_failures, max_retries "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
@@ -2027,6 +2056,24 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 "WHERE l.child_id = ?", (task_id,),
             ).fetchall()
             if all(p["status"] in ("done", "archived") for p in parents):
+                hold_source = _finalize_hold_source(conn, task_id)
+                if hold_source:
+                    # Finalize-verb successor of a completed/archived card: keep
+                    # parked in todo/blocked for explicit Hermes confirmation.
+                    already = conn.execute(
+                        "SELECT 1 FROM task_events WHERE task_id = ? "
+                        "AND kind = 'finalize_hold' LIMIT 1", (task_id,),
+                    ).fetchone()
+                    if already is None:
+                        _append_event(
+                            conn, task_id, "finalize_hold",
+                            {
+                                "reason": "completed_lineage_finalize_verb",
+                                "source_task_id": hold_source,
+                                "status": "todo" if cur_status == "todo" else "blocked",
+                            },
+                        )
+                    continue
                 resume_status = _resume_status_from_events(conn, task_id)
                 if cur_status == "blocked":
                     # At the breaker limit, no auto-recovery (else block ->
@@ -2599,13 +2646,30 @@ def _claim_is_live(trow) -> bool:
     )
 
 
+def _was_scheduled_card(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the card is (or ever was) parked in ``scheduled``."""
+    row = conn.execute(
+        "SELECT status FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is not None and row["status"] == "scheduled":
+        return True
+    return conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'scheduled' LIMIT 1",
+        (task_id,),
+    ).fetchone() is not None
+
+
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
 ) -> bool:
-    """``running|ready|blocked|review -> done``; records ``result``.
+    """``running|ready|blocked|review|scheduled -> done``; records ``result``.
+
+    ``scheduled`` is accepted so an operator can complete a time-parked card
+    early; a card that was ever ``scheduled`` auto-archives right after
+    completion.
 
     ``ready`` is accepted for manual CLI completion, ``review`` for human
     approval. A ``running`` task under a live claim is only completed with
@@ -2664,7 +2728,7 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked', 'review')
+                   AND status IN ('running', 'ready', 'blocked', 'review', 'scheduled')
                 """
         params: tuple = (result, now, task_id)
         if expected_run_id is not None:
@@ -2696,10 +2760,21 @@ def complete_task(
             run_id=run_id,
         )
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
+    was_scheduled = _was_scheduled_card(conn, task_id)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
     recompute_ready(conn)  # separate txn so children see ``done``
     _cleanup_workspace(conn, task_id)
+    if was_scheduled:
+        # scheduled-card auto-archive hook: a parked card completed by hand (or
+        # after its wake) leaves the board immediately so the wake timer can
+        # never re-consume it (github-collab-protocol ⑦).
+        with write_txn(conn):
+            _append_event(
+                conn, task_id, "scheduled_auto_archive",
+                {"reason": "scheduled_card_completed"},
+            )
+        archive_task(conn, task_id)
     _done_task = get_task(conn, task_id)
     if fire_lifecycle_hook:
         _fire_task_hook("kanban_task_completed", _done_task, task_id, run_id, summary=handoff_summary)

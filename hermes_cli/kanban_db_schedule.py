@@ -142,6 +142,10 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
             note="invariant recovery on scheduled wake",
         )
         landing = _kb._landing_status_after_parents(conn, task_id)
+        if landing == "ready" and _kb._finalize_hold_source(conn, task_id):
+            # Auto wake must not auto-ready a finalize-verb successor of a
+            # completed/archived card; park in todo for explicit confirmation.
+            landing = "todo"
         conn.execute(
             "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
