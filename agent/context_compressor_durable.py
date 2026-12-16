@@ -7,6 +7,7 @@ store's own methods. ``ContextCompressor`` takes ``DurableStateMixin`` as a base
 
 from __future__ import annotations
 
+import inspect
 import logging
 import sqlite3
 from typing import Any, Optional
@@ -30,6 +31,7 @@ _DURABLE_VERBS = {
     "set_compression_recovery_deadline": ("lineage", "set_compression_recovery_deadline"),
     "get_session_model_config_value": ("sessions", "get_model_config_value"),
     "patch_session_model_config": ("sessions", "patch_model_config"),
+    "patch_session_model_config_best_effort": ("sessions", "patch_model_config"),
     "record_compression_failure_cooldown": ("messages", "record_compression_cooldown"),
     "clear_compression_failure_cooldown": ("messages", "clear_compression_cooldown"),
 }
@@ -80,18 +82,33 @@ class DurableStateMixin:
             logger.debug("%s lookup failed%s: %s", label, suffix, exc)
         return False, default
 
-    def _durable_write(self, method: str, label: str, *args) -> bool:
-        """Best-effort write of a durable per-session value; True only when the write succeeded."""
+    def _durable_write(self, method: str, label: str, *args, best_effort: bool = False) -> bool:
+        """Best-effort write of a durable per-session value; True only when the write succeeded.
+
+        ``best_effort=True`` routes the model-config sidecar patch through the worker store's
+        refusal-tolerant verb; owner-side handles (and stores without that verb) keep the same
+        critical write."""
         try:
+            session_db = getattr(self, "_session_db", None)
+            store = DurableStateMixin._store_interface(self)
+            if best_effort and method == "patch_session_model_config":
+                # Only a writer handle (whose interface maps both names to ('sessions',
+                # 'patch_model_config')) or a session_db that genuinely defines the
+                # refusal-tolerant verb takes the downgrade; a gateway/duck store with only the
+                # critical verb keeps it (#t_887b74d1 review S2). getattr_static avoids a
+                # __getattr__ that synthesizes a refusing callable for every unknown name.
+                if store is not None or inspect.getattr_static(
+                        session_db, "patch_session_model_config_best_effort", None) is not None:
+                    method = "patch_session_model_config_best_effort"
             # Resolving the verb touches the handle: an engine still bound to a handle its previous owner closed
             # (a reused plugin engine before agent init rebinds it, #163284) fails this write, not the caller.
             # Class-qualified: tests bind this single method onto a bare stub.
-            setter = _durable_verb(DurableStateMixin._store_interface(self), getattr(self, "_session_db", None), method)
+            setter = _durable_verb(store, session_db, method)
             session_id = getattr(self, "_session_id", "")
             if not session_id or not callable(setter):
                 return False
-            setter(session_id, *args)
-            return True
+            result = setter(session_id, *args)
+            return result is not False
         except Exception as exc:  # health: allow BLE001 -- a durable write is best-effort: any failure reports False
             suffix = "" if isinstance(exc, (sqlite3.Error, PersistenceError)) else " (non-sqlite)"
             logger.info("%s persist failed%s: %s", label, suffix, exc)

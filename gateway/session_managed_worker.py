@@ -790,6 +790,20 @@ async def execute_managed(authority, ref, row, policy):
                 return _interrupted_before_bootstrap(authority, row, worker.stop_cause)
             _record_lost_attempt(authority, policy, exc, reason, scope)  # nothing bound: a late note is dropped, never misbooked
             raise
+        if accepted is not None:
+            # The result frame was already accepted before the worker was lost: converge on it
+            # like the finished path instead of publishing an unknown outcome (t_887b74d1).
+            # This branch also runs when the loss is a CancelledError (including a cancellation
+            # after acceptance): the accepted turn is already durable, so the cancellation is
+            # deliberately swallowed and the accepted result converges, making cancellation
+            # converge too. A second cancellation during the awaited settlement below is the
+            # remaining narrow window before pending_results is written.
+            accepted = _with_stop_cause(accepted, worker)
+            await _finalize_managed_refusal(authority, scope['session_id'], accepted)
+            authority.pending_results[row['admission_id']] = {
+                'result': {**accepted, 'local_viewer': True}, 'usage': usage,
+                **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
+            return accepted['final_response']
         await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope))
         live = authority.sessions[ref.session_id]
         authority._publish_pending(ref)  # reads storage: before the lock (persistence.core.io_guard)

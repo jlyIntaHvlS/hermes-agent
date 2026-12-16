@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError
+from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError, WorkerReceiptTimeout
 
 
 def test_outbox_freezes_failed_payload_and_reopens_exclusively(tmp_path):
@@ -153,3 +153,161 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
             store._outbox_owner.close()
     finally:
         db.close()
+
+
+class _ReceiptOwner:
+    """Fake owner mirroring persistence/sqlite/workers/_receipt.py: the receipt ledger starts at
+    last_sequence 0 and every worker.persist must carry sequence == last_sequence + 1; a refusal
+    rolls the transaction back, so the refused sequence is not consumed."""
+    def __init__(self, refuse_sidecars=False):
+        self.last_sequence = 0
+        self.sent = []
+        self.refused = []
+        self.refuse_sidecars = refuse_sidecars
+
+    def __call__(self, method, **params):
+        assert method == 'worker.persist'
+        sequence = params['sequence']
+        if sequence != self.last_sequence + 1:
+            self.refused.append((params['operation'], sequence, 'sequence_gap'))
+            raise WorkerPersistenceError('invalid_params')
+        if params['operation'] == 'session.sidecars' and self.refuse_sidecars:
+            self.refused.append((params['operation'], sequence, 'unknown_sidecar_key'))
+            raise WorkerPersistenceError('invalid_params')
+        self.sent.append((params['operation'], sequence))
+        self.last_sequence = sequence
+        return {'count': 1, 'annotations': [{}]}
+
+
+def test_best_effort_sidecar_refusal_restores_sequence_for_the_next_critical_write(tmp_path):
+    """An owner refusal of a non-critical sidecar patch is rolled back out of memory—including
+    the sequence it consumed—and warned: the store stays usable for the turn's critical writes
+    and the next write carries the next contiguous sequence (defect ① + review S1, t_887b74d1)."""
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    owner = _ReceiptOwner(refuse_sidecars=True)
+    store = RuntimeSessionStore(owner, scope, tmp_path / 'private')
+    try:
+        assert store.journal['next_sequence'] == 1
+        assert store.patch_session_model_config_best_effort('s', {'bad.key': 1}, 'prepared summary') is False
+        assert store.failure is None and not store.journal['pending']
+        assert store.journal['next_sequence'] == 1
+        disk = json.loads(store.path.read_text())
+        assert disk['pending'] == [] and disk['next_sequence'] == 1
+        assert owner.refused == [('session.sidecars', 1, 'unknown_sidecar_key')]
+        assert owner.last_sequence == 0
+        # The next critical writes reuse sequence 1 contiguously: no invalid_params, no sticky failure.
+        store.append_messages_batch('s', [{'role': 'user', 'content': 'still works'}])
+        store.finish()
+        assert store.failure is None and not store.journal['pending']
+        assert owner.refused == [('session.sidecars', 1, 'unknown_sidecar_key')]
+        assert owner.sent == [('transcript.append', 1), ('execution.finish', 2)]
+        assert owner.last_sequence == 2
+    finally:
+        store.close()
+
+
+def test_best_effort_sidecar_rpc_refusal_restores_sequence_for_the_next_critical_write(tmp_path):
+    """WorkerRPCRefused is raised before the request left the process, so the owner ledger is
+    untouched and the refused sequence is reused by the next critical write (review S1)."""
+    from agent.runtime_session_store import WorkerRPCRefused
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    owner = _ReceiptOwner()
+    attempts = []
+    def rpc(method, **params):
+        attempts.append((params['operation'], params['sequence']))
+        if params['operation'] == 'session.sidecars':
+            raise WorkerRPCRefused('synchronous_rpc_on_event_loop')
+        return owner(method, **params)
+    store = RuntimeSessionStore(rpc, scope, tmp_path / 'private')
+    try:
+        assert store.patch_session_model_config_best_effort('s', {'bad.key': 1}, 'prepared summary') is False
+        assert store.failure is None and store.journal['next_sequence'] == 1
+        assert attempts == [('session.sidecars', 1)]
+        assert owner.last_sequence == 0
+        store.append_messages_batch('s', [{'role': 'user', 'content': 'still works'}])
+        assert store.failure is None
+        assert owner.sent == [('transcript.append', 1)]
+        assert owner.refused == []
+    finally:
+        store.close()
+
+
+def test_best_effort_sidecar_rejects_non_strict_json_patch_without_poisoning_the_store(tmp_path):
+    """A patch that is not strict JSON (NaN) is a caller error: the write returns False, the
+    journal and sequence stay untouched, and later critical writes still succeed (review S3)."""
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    owner = _ReceiptOwner()
+    store = RuntimeSessionStore(owner, scope, tmp_path / 'private')
+    try:
+        before = store.path.read_text()
+        assert store.patch_session_model_config_best_effort('s', {'k': float('nan')}, 'prepared summary') is False
+        assert store.failure is None
+        assert store.journal['pending'] == [] and store.journal['next_sequence'] == 1
+        assert store.path.read_text() == before
+        assert not owner.sent
+        store.append_messages_batch('s', [{'role': 'user', 'content': 'still works'}])
+        assert owner.sent == [('transcript.append', 1)]
+        assert store.failure is None
+    finally:
+        store.close()
+
+
+def test_best_effort_sidecar_skips_when_store_already_has_a_pending_write(tmp_path, monkeypatch):
+    monkeypatch.setattr('agent.runtime_session_store.RECEIPT_RECOVERY_S', 0)
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    def rpc(method, **params):
+        raise WorkerReceiptTimeout('owner silent')
+    store = RuntimeSessionStore(rpc, scope, tmp_path / 'private')
+    try:
+        with pytest.raises(WorkerReceiptTimeout):
+            store.queue_token_counts('s', input_tokens=1)
+        before = json.loads(store.path.read_text())
+        assert store.patch_session_model_config_best_effort('s', {'bad.key': 1}, 'prepared summary') is False
+        assert store.failure is not None
+        assert json.loads(store.path.read_text()) == before
+    finally:
+        with pytest.raises(WorkerPersistenceError, match='owner silent'):
+            store.close()
+
+
+def test_best_effort_sidecar_unknown_outcome_keeps_sticky_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr('agent.runtime_session_store.RECEIPT_RECOVERY_S', 0)
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    def rpc(method, **params):
+        raise WorkerReceiptTimeout('owner silent')
+    store = RuntimeSessionStore(rpc, scope, tmp_path / 'private')
+    try:
+        assert store.patch_session_model_config_best_effort('s', {'k': 1}, 'prepared summary') is False
+        assert store.failure == 'owner silent'
+        assert leave_pending(store)
+        with pytest.raises(WorkerPersistenceError, match='owner silent'):
+            store.queue_token_counts('s', input_tokens=1)
+    finally:
+        with pytest.raises(WorkerPersistenceError, match='owner silent'):
+            store.close()
+
+
+def test_best_effort_sidecar_rollback_journal_save_failure_stays_sticky(tmp_path, monkeypatch):
+    scope = {'session_id': 's', 'execution_id': 'w', 'epoch': 1}
+    calls = {'n': 0}
+    def rpc(method, **params):
+        calls['n'] += 1
+        raise WorkerPersistenceError('invalid_params: unknown sidecar key')
+    store = RuntimeSessionStore(rpc, scope, tmp_path / 'private')
+    real_save = store._save
+    def second_save_fails(journal):
+        if calls['n'] and journal.get('pending') == []:
+            raise OSError('disk unavailable')
+        return real_save(journal)
+    monkeypatch.setattr(store, '_save', second_save_fails)
+    try:
+        assert store.patch_session_model_config_best_effort('s', {'bad.key': 1}, 'prepared summary') is False
+        assert store.failure == 'disk unavailable'
+        assert store.journal['pending'], 'the unacknowledged entry stays for receipt recovery'
+    finally:
+        store._outbox_owner.close()
+
+
+def leave_pending(store):
+    pending = store.journal['pending']
+    return len(pending) == 1 and pending[0]['operation'] == 'session.sidecars'

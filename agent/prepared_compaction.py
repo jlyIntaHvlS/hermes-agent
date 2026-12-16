@@ -340,6 +340,7 @@ class PreparedCompaction:
                 self._entry = None
         if entry is not None and compressor._durable_write(
             "patch_session_model_config", "prepared summary", {SAVED_SUMMARY_KEY: _saved_row(entry)},
+            best_effort=True,
         ):
             self._restored_for = None  # should this state serve the session again, it reloads the row
             _record("saved", reason=code, origin=_origin(entry))
@@ -358,7 +359,7 @@ class PreparedCompaction:
         session_id = getattr(compressor, "_session_id", "")
         if session_id:
             self._restored_for = session_id
-            compressor._durable_write("patch_session_model_config", "prepared summary", {SAVED_SUMMARY_KEY: None})
+            compressor._durable_write("patch_session_model_config", "prepared summary", {SAVED_SUMMARY_KEY: None}, best_effort=True)
 
     def restore(self, compressor: Any) -> None:
         """Load the summary a closed chat saved for the bound session (once per session) as the candidate, and
@@ -372,7 +373,7 @@ class PreparedCompaction:
         )
         if row is None:
             return
-        compressor._durable_write("patch_session_model_config", "prepared summary", {SAVED_SUMMARY_KEY: None})
+        compressor._durable_write("patch_session_model_config", "prepared summary", {SAVED_SUMMARY_KEY: None}, best_effort=True)
         entry = _from_saved_row(row)
         if entry is None:
             miss: Optional[_Miss] = _Miss("shape_changed", "saved summary unreadable")

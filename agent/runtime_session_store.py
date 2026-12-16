@@ -612,6 +612,64 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._session(session_id)
         self._apply('session.sidecars', {'patch': patch})
 
+    def patch_session_model_config_best_effort(self, session_id, patch, label=''):
+        """Best-effort sidecar patch: an owner refusal is rolled back out of memory and warned
+        instead of poisoning the store (#t_887b74d1). A result-unknown failure stays sticky and
+        the journal entry remains for receipt recovery."""
+        self._session(session_id)
+        with self.lock:
+            if self.failure or self.journal['pending']:
+                logger.warning('%s persist skipped: store has a failure or a pending write (%s)', label,
+                               self.failure or 'pending_receipt')
+                return False
+            sequence = self.journal['next_sequence']
+            try:
+                # Strict-JSON serialize before touching memory or disk: a patch that cannot be
+                # serialized (NaN, a non-JSON value) is a deterministic caller error, so the write
+                # is skipped without poisoning the store.
+                entry = json.loads(json.dumps({'sequence': sequence, 'operation': 'session.sidecars',
+                                               'payload': {'patch': patch}}, allow_nan=False))
+                candidate = json.loads(json.dumps(self.journal))
+            except (TypeError, ValueError) as exc:
+                logger.warning('%s persist skipped: entry is not strict JSON (%s)', label, exc)
+                return False
+            candidate['pending'].append(entry)
+            candidate['next_sequence'] = sequence + 1
+            try:
+                self._save(candidate)
+            except Exception as exc:
+                self._record_failure(exc)
+                logger.warning('%s persist skipped: journal save failed (%s)', label, exc)
+                return False
+            self.journal = candidate
+            try:
+                self.retry_pending()
+                return True
+            except Exception as exc:
+                deterministic = (isinstance(exc, WorkerPersistenceError)
+                                 and not isinstance(exc, WorkerOwnerUnavailable)
+                                 and not self._owner_unreachable(exc))
+                pending = self.journal['pending']
+                if deterministic and pending and pending[0].get('sequence') == sequence \
+                        and pending[0] == entry:
+                    # A deterministic refusal (owner JSON-RPC error, or a request never sent) means
+                    # the owner did not advance its receipt ledger, so its sequence is restored too:
+                    # leaving a gap would make the next critical write fail invalid_params (S1).
+                    rolled_back = dict(self.journal, pending=pending[1:], next_sequence=sequence)
+                    try:
+                        self._save(rolled_back)
+                    except Exception as save_exc:
+                        self._record_failure(save_exc)
+                        logger.warning('%s persist skipped: rollback save failed (%s)', label, save_exc)
+                        return False
+                    self.journal = rolled_back
+                    self.failure = None
+                    self._failure_retryable = False
+                    logger.warning('%s persist refused and rolled back: %s', label, exc)
+                    return False
+                logger.warning('%s persist failed; store failure stays sticky: %s', label, exc)
+                return False
+
     def update_session_tool_names(self, session_id, pin):
         # The tools[] freeze pin ({"version", "tools"[, "delegation_backend"]}; None clears): without it every
         # fresh worker re-probes check_fns and a config flip between turns silently forks the cached prefix.
