@@ -116,9 +116,12 @@ class DispatchResult:
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
     memory_pressure: Optional[str] = None
-    """Memory pressure that restricted this tick: ``"critical"`` (no new
-    workers), ``"elevated"`` (at most one), ``None`` (no restriction).
-    Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    """Memory pressure observed this tick: ``"critical"`` or ``"elevated"``
+    whenever the tick sampled at/above the guard threshold, even if the
+    concurrency caps had already closed the tick (sampling happens first so
+    saturated ticks still record pressure for post-hoc attribution);
+    ``None`` when pressure was ok/unknown. Reclaim/promotion bookkeeping
+    still ran; deferred tasks stay queued."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -2048,6 +2051,21 @@ def _tick_spawn_budget(
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
     """
+    # Memory-pressure guard: a static cap can't see the host's actual state.
+    # critical -> spawn nothing this tick; elevated -> at most one new worker.
+    # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
+    # wait for a later tick. "unknown" imposes no restriction.
+    #
+    # Sample BEFORE the concurrency-cap early returns: a saturated board (all
+    # slots in use) is exactly when memory is tightest, yet returning first
+    # meant saturated ticks never sampled and logged ZERO pressure warnings
+    # through an OOM window (t_161520ee). Sampling here only records the level;
+    # the caps below still decide whether anything spawns, so spawn decisions
+    # are unchanged.
+    pressure = _memory_pressure_level()
+    if pressure in ("elevated", "critical"):
+        result.memory_pressure = pressure
+
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
     # board call (kanban_complete/kanban_block/kanban_request_review) or the TTL reclaims them.
@@ -2057,33 +2075,36 @@ def _tick_spawn_budget(
         running_count = count_running_tasks(conn)
 
     # Both ready and review loops consume from the same budget.
+    capped = False
     if max_spawn is not None:
         if running_count >= max_spawn:
-            return False, None
-        spawn_budget = max_spawn - running_count
+            capped = True
+        else:
+            spawn_budget = max_spawn - running_count
 
-    if max_in_progress is not None:
+    if not capped and max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
-            return False, None
-        remaining = max_in_progress - total_running
-        if spawn_budget is None or spawn_budget > remaining:
-            spawn_budget = remaining
+            capped = True
+        else:
+            remaining = max_in_progress - total_running
+            if spawn_budget is None or spawn_budget > remaining:
+                spawn_budget = remaining
 
-    # Memory-pressure guard: a static cap can't see the host's actual state.
-    # critical -> spawn nothing this tick; elevated -> at most one new worker.
-    # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
-    # wait for a later tick. "unknown" imposes no restriction.
-    pressure = _memory_pressure_level()
     if pressure == "critical":
-        result.memory_pressure = pressure
         _kb._log.warning(
             "kanban dispatch: system memory pressure is critical; "
             "spawning no new workers this tick (deferred, not dropped)"
         )
         return False, None
+    if capped:
+        if pressure == "elevated":
+            _kb._log.warning(
+                "kanban dispatch: system memory pressure is elevated; "
+                "concurrency cap already reached, no new workers this tick"
+            )
+        return False, None
     if pressure == "elevated":
-        result.memory_pressure = pressure
         if spawn_budget is None or spawn_budget > 1:
             _kb._log.warning(
                 "kanban dispatch: system memory pressure is elevated; "

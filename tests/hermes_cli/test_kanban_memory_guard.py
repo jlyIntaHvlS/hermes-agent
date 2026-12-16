@@ -196,6 +196,9 @@ def test_dispatch_elevated_pressure_does_not_widen_tighter_budget(
 
     assert not spawns
     assert not res.spawned
+    # Saturated tick still sampled pressure (t_161520ee): recorded, and the
+    # spawn decision stays capped (budget not widened to 1).
+    assert res.memory_pressure == "elevated"
 
 
 def test_dispatch_unknown_pressure_imposes_no_restriction(
@@ -238,3 +241,94 @@ def test_dispatch_critical_pressure_still_runs_reclaim_bookkeeping(
     assert res.memory_pressure == "critical"
     assert row is not None
     assert row.status == "ready"
+
+
+# ---------------------------------------------------------------------------
+# Saturated ticks still sample pressure (t_161520ee)
+# ---------------------------------------------------------------------------
+
+
+def _one_running_one_ready(conn) -> tuple[str, str]:
+    running = kb.create_task(conn, title="running", assignee="alice")
+    kb.claim_task(conn, running)
+    ready = kb.create_task(conn, title="ready", assignee="bob")
+    return running, ready
+
+
+@pytest.mark.parametrize("level", ["elevated", "critical"])
+def test_capped_tick_records_pressure_and_warns(
+    kanban_home, all_assignees_spawnable, monkeypatch, caplog, level,
+):
+    """A tick stopped by the concurrency cap must still sample and record
+    pressure: during an OOM window the board is saturated, and the old
+    cap-first ordering returned before sampling → zero warnings logged."""
+    monkeypatch.setattr(
+        kbd, "_system_memory_sample", lambda: _pressure_sample(level)
+    )
+    spawns = []
+
+    def fake_spawn(task, workspace, board=None):
+        spawns.append(task.id)
+        return 42
+
+    with kbc.connect() as conn:
+        _one_running_one_ready(conn)
+        with caplog.at_level("WARNING", logger="hermes_cli.kanban_db"):
+            res = kbd.dispatch_once(conn, spawn_fn=fake_spawn, max_in_progress=1)
+
+    # Spawn decision is unchanged: the cap still holds the ready task back.
+    assert not spawns
+    assert not res.spawned
+    # ...but the observed pressure is recorded for attribution and logged.
+    assert res.memory_pressure == level
+    assert kbd.describe_suppression([res]) == f"memory_pressure={level}"
+    assert any(
+        f"system memory pressure is {level}" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_max_spawn_capped_tick_records_critical_pressure(
+    kanban_home, all_assignees_spawnable, monkeypatch, caplog,
+):
+    """The max_spawn early return is sampled too (not only max_in_progress)."""
+    monkeypatch.setattr(
+        kbd, "_system_memory_sample", lambda: _pressure_sample("critical")
+    )
+    spawns = []
+
+    def fake_spawn(task, workspace, board=None):
+        spawns.append(task.id)
+        return 42
+
+    with kbc.connect() as conn:
+        _one_running_one_ready(conn)
+        with caplog.at_level("WARNING", logger="hermes_cli.kanban_db"):
+            res = kbd.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=1)
+
+    assert not spawns
+    assert res.memory_pressure == "critical"
+    assert any(
+        "system memory pressure is critical" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_capped_tick_under_ok_pressure_records_none(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    monkeypatch.setattr(
+        kbd, "_system_memory_sample", lambda: _pressure_sample("ok")
+    )
+    spawns = []
+
+    def fake_spawn(task, workspace, board=None):
+        spawns.append(task.id)
+        return 42
+
+    with kbc.connect() as conn:
+        _one_running_one_ready(conn)
+        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn, max_in_progress=1)
+
+    assert not spawns
+    assert res.memory_pressure is None
