@@ -1885,6 +1885,18 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
     HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
 
 
+@pytest.fixture(autouse=True)
+def _neutralize_kanban_worker_scope(monkeypatch):
+    """The suite itself may run inside a real ``hermes-worker-*`` scope (kanban worker).
+
+    Gateway spawn paths refuse to launch an unmanaged daemon inside a worker scope;
+    tests must opt in to that refusal explicitly rather than inherit the host's scope.
+    """
+    from gateway import systemd_scope
+
+    monkeypatch.setattr(systemd_scope, "current_kanban_worker_scope", lambda: None)
+
+
 @pytest.fixture
 def real_bash() -> str:
     """A bash that runs shell scripts: on the Windows runners PATH resolves ``bash`` to

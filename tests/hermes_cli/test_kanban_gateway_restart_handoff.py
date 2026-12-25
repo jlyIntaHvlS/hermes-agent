@@ -268,3 +268,121 @@ def test_real_user_systemd_scope_preserves_worker_context(
                                env=systemd_scope.systemd_user_bus_env(), check=False)
         assert state.stdout.strip() in ('inactive', 'failed'), state.stdout + state.stderr
     print(json.dumps({'worker': payload, 'scope_after_cleanup': state.stdout.strip()}))
+
+
+def test_kanban_worker_scope_parsing_matches_only_worker_scopes() -> None:
+    from gateway.systemd_scope import kanban_worker_scope_from_cgroup
+
+    assert kanban_worker_scope_from_cgroup(
+        "0::/user.slice/user-0.slice/user@0.service/hermes-worker-kanban-t_180e242e-run-153.scope\n"
+    ) == "hermes-worker-kanban-t_180e242e-run-153.scope"
+    assert kanban_worker_scope_from_cgroup(
+        "0::/user.slice/user-0.slice/user@0.service/hermes-gateway.service\n"
+    ) is None
+    assert kanban_worker_scope_from_cgroup(
+        "0::/user.slice/user-0.slice/user@0.service/hermes-gateway.service/child.scope\n"
+    ) is None
+    assert kanban_worker_scope_from_cgroup("") is None
+
+
+@pytest.mark.platforms("linux")
+def test_unmanaged_gateway_spawn_refused_inside_kanban_worker_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gateway import systemd_scope
+    from hermes_cli import gateway_runtime_start as start
+    from hermes_cli.gateway_runtime_service import RuntimeStartError
+
+    scope = "hermes-worker-kanban-t_180e242e-run-153.scope"
+    monkeypatch.setattr(systemd_scope, "current_kanban_worker_scope", lambda: scope)
+    monkeypatch.setattr(
+        start.subprocess, "Popen",
+        lambda *_args, **_kwargs: pytest.fail("unmanaged gateway spawned inside a worker scope"),
+    )
+    with pytest.raises(RuntimeStartError) as excinfo:
+        start.spawn_unmanaged_gateway(tmp_path, deadline=time.monotonic() + 5, idle_exit=True)
+    assert excinfo.value.reason == "worker_scope_refusal"
+    assert scope in (excinfo.value.detail or "")
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.platforms("linux")
+def test_detached_restart_inside_worker_scope_never_spawns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from gateway import systemd_scope
+    from hermes_cli import gateway_runtime_start as start
+
+    scope = "hermes-worker-kanban-t_180e242e-run-153.scope"
+    monkeypatch.setattr(systemd_scope, "current_kanban_worker_scope", lambda: scope)
+    monkeypatch.setattr(
+        start.subprocess, "Popen",
+        lambda *_args, **_kwargs: pytest.fail("replacement gateway spawned inside a worker scope"),
+    )
+    assert start.start_detached_replacement(tmp_path) == 1
+    err = capsys.readouterr().err
+    assert "Cannot start an unmanaged gateway" in err and scope in err
+
+
+@pytest.mark.platforms("linux")
+def test_worker_in_real_scope_refuses_unmanaged_gateway_and_scope_reaps(
+    request, worker_setup: tuple[Path, kb.Task], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real dispatcher worker scope (MemoryMax-bounded) must refuse to become a
+    gateway's cgroup, and the scope must vanish once the worker exits."""
+    from dataclasses import replace
+    from uuid import uuid4
+    from gateway import systemd_scope
+
+    if not systemd_scope._systemd_run_user_scope_available():
+        pytest.skip("systemd-run --user --scope is unavailable on this host")
+
+    workspace, task = worker_setup
+    task = replace(task, id=f"t_gateway_refusal_{uuid4().hex}")
+    unit = f"hermes-worker-kanban-{task.id}-run-{task.current_run_id}.scope"
+    request.node.live_system_guard_owned_units = {unit}
+    receipt = workspace / "refusal.json"
+    script = (
+        "import json, pathlib, sys, time; "
+        "from gateway.systemd_scope import current_kanban_worker_scope; "
+        "from hermes_cli import gateway_runtime_start as start; "
+        "from hermes_cli.gateway_runtime_service import RuntimeStartError; "
+        "scope = current_kanban_worker_scope(); "
+        "result = {'scope': scope}; "
+        "\n"
+        "try:\n"
+        "    start.spawn_unmanaged_gateway(pathlib.Path(sys.argv[2]), deadline=time.monotonic()+5, idle_exit=True)\n"
+        "    result['refused'] = False\n"
+        "except RuntimeStartError as exc:\n"
+        "    result.update(refused=True, reason=exc.reason, detail=exc.detail)\n"
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps(result)); time.sleep(0.3)"
+    )
+    monkeypatch.setattr(
+        kbd, "_worker_argv",
+        lambda task, profile_arg, hermes_home: [sys.executable, "-c", script, str(receipt), str(workspace)],
+    )
+    monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
+
+    pid = kbd._default_spawn(task, str(workspace))
+    try:
+        deadline = time.monotonic() + 15
+        while not receipt.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert receipt.exists(), (kb.worker_logs_dir() / f"{task.id}.log").read_text(
+            encoding="utf-8", errors="replace")
+        payload = json.loads(receipt.read_text(encoding="utf-8"))
+        assert payload["scope"] == unit
+        assert payload["refused"] is True
+        assert payload["reason"] == "worker_scope_refusal"
+        assert unit in payload["detail"]
+        import psutil
+        assert psutil.Process(pid).wait(timeout=5) == 0
+    finally:
+        subprocess.run(["systemctl", "--user", "stop", unit], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=10, check=False,
+                       env=systemd_scope.systemd_user_bus_env())
+        state = subprocess.run(["systemctl", "--user", "show", unit, "--property=ActiveState", "--value"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                               env=systemd_scope.systemd_user_bus_env(), check=False)
+        assert state.stdout.strip() in ("inactive", "failed"), state.stdout + state.stderr

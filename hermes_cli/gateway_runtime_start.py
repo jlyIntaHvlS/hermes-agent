@@ -83,6 +83,15 @@ CLIENT_ELEVATED_REMEDY = (
     "Hermes is running as administrator, and a gateway it started would run as administrator too, "
     "which locks every normal Hermes window out of it. Start Hermes from a normal (non-administrator) window")
 
+# A Kanban worker's transient scope has a finite MemoryMax and exists only while a process
+# remains in its cgroup: a detached gateway spawned there is capped by the worker's budget,
+# OOM-killed when it spikes, and keeps the dead worker's scope alive for hours.
+KANBAN_WORKER_SCOPE_REFUSAL = (
+    "Cannot start an unmanaged gateway from inside the Kanban worker scope {scope}: that scope "
+    "carries the worker's MemoryMax and lifetime, so the gateway would inherit the worker's "
+    "memory cap and keep the scope alive after the worker exits. Start the installed gateway "
+    "service instead (`hermes gateway start`).")
+
 
 def _daemon_python(root: Path, home: Path) -> str:
     """The interpreter an auto-started daemon of *home* runs on.
@@ -154,6 +163,14 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
     # Administrator) every window of this user is elevated and attaches to this gateway.
     if process_is_elevated() and process_elevation_type() != TOKEN_ELEVATION_TYPE_DEFAULT:
         raise RuntimeStartError("client_elevated", detail=CLIENT_ELEVATED_REMEDY)
+    # Environment stripping cannot leave the kernel cgroup: a daemon spawned here would
+    # inherit the worker scope's MemoryMax and keep that scope alive after the worker exits.
+    from gateway.systemd_scope import current_kanban_worker_scope
+    if worker_scope := current_kanban_worker_scope():
+        raise RuntimeStartError(
+            "worker_scope_refusal",
+            detail=KANBAN_WORKER_SCOPE_REFUSAL.format(scope=worker_scope),
+        )
     home = profile_home.resolve()
     root = Path(project_root_str())
     # A root home is only pinned by an explicit selector: without one the child's

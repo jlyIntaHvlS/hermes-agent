@@ -43,6 +43,42 @@ _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+# Every dispatcher-spawned Kanban worker runs in a transient scope named with this prefix.
+_KANBAN_WORKER_SCOPE_PREFIX = "hermes-worker-"
+
+
+def kanban_worker_scope_from_cgroup(cgroup_text: str) -> Optional[str]:
+    """The Kanban worker scope unit named by a ``/proc/self/cgroup`` payload, if any.
+
+    A worker scope carries a finite ``MemoryMax`` and its unit lives only as long as
+    some process remains in its cgroup. A daemon that inherits it is capped by the
+    worker's budget, is OOM-killed when a worker spikes, and keeps the dead worker's
+    scope (and limit) alive for hours after the worker itself exited.
+    """
+    for line in cgroup_text.splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        for component in fields[2].split("/"):
+            if component.startswith(_KANBAN_WORKER_SCOPE_PREFIX) and component.endswith(".scope"):
+                return component
+    return None
+
+
+def current_kanban_worker_scope() -> Optional[str]:
+    """The Kanban worker scope this process runs in, read from the kernel cgroup tree.
+
+    Never derived from environment markers: a detached-spawn env-strip removes
+    ``INVOCATION_ID`` but cannot move a process out of its cgroup.
+    """
+    if not _IS_LINUX:
+        return None
+    try:
+        return kanban_worker_scope_from_cgroup(
+            Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+        )
+    except OSError:
+        return None
 
 
 def _worker_memory_max_bytes() -> int:

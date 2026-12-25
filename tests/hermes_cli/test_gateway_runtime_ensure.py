@@ -212,6 +212,7 @@ def test_unmanaged_child_uses_explicit_home_and_survives_launcher_exit(tmp_path,
         "import json,os,sys,time\nfrom pathlib import Path\n"
         "from hermes_cli.gateway_runtime_start import spawn_unmanaged_gateway\n"
         "import hermes_cli.gateway_runtime_start as start\n"
+        "import gateway.systemd_scope as scope; scope.current_kanban_worker_scope = lambda: None\n"
         f"home=Path({str(home)!r})\n"
         "real=start.subprocess.Popen\n"
         "def boundary(argv, **kw):\n"
