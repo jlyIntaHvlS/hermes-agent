@@ -125,6 +125,32 @@ Para las listas de comandos completas, consulta la [guía de CLI](https://hermes
 
 ---
 
+## Interfaz web
+
+Hermes también ofrece interfaces en el navegador. Tres comandos cubren estas superficies y no son intercambiables:
+
+| Superficie                              | Comando           | Qué es                                                                                          |
+| --------------------------------------- | ----------------- | ----------------------------------------------------------------------------------------------- |
+| Webapp (espacio de trabajo de Desktop)  | `hermes webapp`   | El espacio de trabajo de Hermes Desktop servido al navegador por el gateway. Sustituye al panel siguiente. |
+| Panel web (obsoleto)                    | `hermes dashboard` | Interfaz web heredada para gestionar configuración, claves API y sesiones.                     |
+| Backend sin interfaz                    | `hermes serve`    | Backend JSON-RPC/WebSocket para Hermes Desktop y clientes remotos. No sirve interfaz de navegador. |
+
+```bash
+hermes webapp      # abre el espacio de trabajo de Desktop en el navegador (gateway en http://127.0.0.1:9120)
+hermes serve       # backend sin interfaz en 127.0.0.1:9119
+hermes dashboard   # panel heredado en 127.0.0.1:9119 (obsoleto)
+```
+
+- **`hermes webapp`** sirve el espacio de trabajo cuando `webapp.enabled: true` está definido en `config.yaml` (el comando lo activa si está desactivado), compila el paquete cuando hace falta, inicia el gateway —reiniciándolo una vez si ya estaba en ejecución— y abre un enlace de inicio de sesión de un solo uso. `--host` y `--port` se guardan como `webapp.host` y `webapp.port` (valores por defecto: `127.0.0.1` y `9120`).
+- **`hermes dashboard`** está obsoleto: lo sustituyen la Webapp y Hermes Desktop. Sigue gestionando configuración, claves API y sesiones, y conserva sus subcomandos `register` y `password`.
+- **`hermes serve`** ejecuta el backend sin interfaz para Hermes Desktop y clientes remotos. Nunca abre una interfaz de navegador; `--host` y `--port` son `127.0.0.1` y `9119` por defecto.
+
+Los tres escuchan en `127.0.0.1` por defecto. No expongas ninguno directamente a internet: una dirección fuera de loopback exige un proveedor de inicio de sesión —`hermes webapp register` (OAuth de Nous Portal) o `hermes webapp password` (usuario y contraseña, guardados solo como hash en `dashboard.basic_auth` de `config.yaml`)— y para el acceso remoto se sigue recomendando un proxy inverso o un túnel.
+
+Consulta [Usar el espacio de trabajo de Desktop desde el navegador](https://hermes-agent.nousresearch.com/docs/user-guide/desktop#use-the-desktop-workspace-from-a-browser), [Autenticación de la Webapp](https://hermes-agent.nousresearch.com/docs/user-guide/features/webapp-auth) y [Panel web (obsoleto)](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard).
+
+---
+
 ## Documentación
 
 Toda la documentación está en **[hermes-agent.nousresearch.com/docs](https://hermes-agent.nousresearch.com/docs/)**:

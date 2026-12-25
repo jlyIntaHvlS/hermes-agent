@@ -111,6 +111,32 @@ Hermes 有两种入口：用 `hermes` 启动终端 UI，或运行网关从 Teleg
 
 ---
 
+## Web 界面
+
+Hermes 也提供浏览器界面。以下三个命令对应三种 Web 入口，彼此不能互相替代：
+
+| 入口                        | 命令              | 定位                                                                 |
+| --------------------------- | ----------------- | -------------------------------------------------------------------- |
+| Webapp（Desktop 工作区）    | `hermes webapp`   | 由网关把 Hermes Desktop 工作区提供给浏览器访问，取代下方的旧版仪表盘。 |
+| Web 仪表盘（已废弃）        | `hermes dashboard` | 旧版浏览器界面，用于管理配置、API 密钥和会话。                       |
+| 无头后端                    | `hermes serve`    | 供 Hermes Desktop 和远程客户端连接的 JSON-RPC/WebSocket 后端，不提供浏览器界面。 |
+
+```bash
+hermes webapp      # 在浏览器中打开 Desktop 工作区（网关监听 http://127.0.0.1:9120）
+hermes serve       # 无头后端，监听 127.0.0.1:9119
+hermes dashboard   # 旧版仪表盘，监听 127.0.0.1:9119（已废弃）
+```
+
+- **`hermes webapp`**：当 `config.yaml` 中 `webapp.enabled: true` 时，由网关提供该工作区（本命令会在关闭时自动打开它），必要时构建前端包，启动网关（若网关此前已在运行则重启一次），并打开一次性登录链接。`--host` 和 `--port` 会分别保存为 `webapp.host` 和 `webapp.port`（默认值：`127.0.0.1` 和 `9120`）。
+- **`hermes dashboard`** 已废弃：由 Webapp 和 Hermes Desktop 取代。它仍用于管理配置、API 密钥和会话，并保留 `register` 和 `password` 子命令。
+- **`hermes serve`** 以无头方式运行后端，供 Hermes Desktop 和远程客户端连接。它从不打开浏览器界面；`--host` 和 `--port` 默认分别为 `127.0.0.1` 和 `9119`。
+
+三者的默认监听地址都是 `127.0.0.1`。不要把任何一个直接暴露到公网：绑定到回环地址以外时必须配置登录验证方式——`hermes webapp register`（Nous Portal OAuth）或 `hermes webapp password`（用户名和密码，仅以哈希形式保存在 `config.yaml` 的 `dashboard.basic_auth` 下）——而且远程访问仍建议通过反向代理或隧道。
+
+详见 [在浏览器中使用 Desktop 工作区](https://hermes-agent.nousresearch.com/docs/user-guide/desktop#use-the-desktop-workspace-from-a-browser)、[Webapp 身份验证](https://hermes-agent.nousresearch.com/docs/user-guide/features/webapp-auth) 和 [Web 仪表盘（已废弃）](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard)。
+
+---
+
 ## 文档
 
 所有文档位于 **[hermes-agent.nousresearch.com/docs](https://hermes-agent.nousresearch.com/docs/)**：

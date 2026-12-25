@@ -148,6 +148,40 @@ hermes setup --portal
 
 ---
 
+## ویب انٹرفیس (Web UI)
+
+ہرمیس میں براؤزر کے ذریعے استعمال ہونے والے انٹرفیس بھی موجود ہیں۔ ان کے لیے تین کمانڈز ہیں اور یہ ایک دوسرے کا متبادل نہیں:
+
+<div dir="ltr">
+
+| سطح (Surface)               | کمانڈ              | یہ کیا ہے                                                                                       |
+| --------------------------- | ------------------ | ----------------------------------------------------------------------------------------------- |
+| Webapp (Desktop workspace)  | `hermes webapp`    | گیٹ وے کے ذریعے براؤزر میں کھلنے والا ہرمیس ڈیسک ٹاپ ورک اسپیس۔ یہ نیچے دیے گئے پرانے ڈیش بورڈ کی جگہ لیتا ہے۔ |
+| Web dashboard (deprecated)  | `hermes dashboard` | کنفیگ، API کیز اور سیشنز کے انتظام کے لیے پرانا براؤزر انٹرفیس۔                                 |
+| Headless backend            | `hermes serve`     | ہرمیس ڈیسک ٹاپ اور ریموٹ کلائنٹس کے لیے JSON-RPC/WebSocket بیک اینڈ۔ کوئی براؤزر UI فراہم نہیں کرتا۔ |
+
+</div>
+
+<div dir="ltr">
+
+```bash
+hermes webapp      # ڈیسک ٹاپ ورک اسپیس براؤزر میں کھولیں (گیٹ وے http://127.0.0.1:9120 پر)
+hermes serve       # ہیڈ لیس بیک اینڈ 127.0.0.1:9119 پر
+hermes dashboard   # پرانا ڈیش بورڈ 127.0.0.1:9119 پر (deprecated)
+```
+
+</div>
+
+- **`hermes webapp`** جب `config.yaml` میں `webapp.enabled: true` ہو تو یہ ورک اسپیس گیٹ وے کے ذریعے فراہم کرتا ہے (بند ہو تو یہ کمانڈ خود آن کر دیتی ہے)، ضرورت پڑنے پر بنڈل بناتا ہے، گیٹ وے شروع کرتا ہے — اگر پہلے سے چل رہا ہو تو ایک بار ری اسٹارٹ کرتا ہے — اور ایک بار استعمال ہونے والا سائن اِن لنک کھولتا ہے۔ `--host` اور `--port` بالترتیب `webapp.host` اور `webapp.port` میں محفوظ ہوتے ہیں (ڈیفالٹ: `127.0.0.1` اور `9120`)۔
+- **`hermes dashboard`** متروک (deprecated) ہے: اس کی جگہ Webapp اور ہرمیس ڈیسک ٹاپ نے لے لی ہے۔ یہ اب بھی کنفیگ، API کیز اور سیشنز کا انتظام کرتا ہے اور اس کے `register` اور `password` سب کمانڈز برقرار ہیں۔
+- **`hermes serve`** ہرمیس ڈیسک ٹاپ اور ریموٹ کلائنٹس کے لیے بیک اینڈ کو ہیڈ لیس (headless) چلاتا ہے۔ یہ کبھی براؤزر UI نہیں کھولتا؛ `--host` اور `--port` ڈیفالٹ میں `127.0.0.1` اور `9119` ہیں۔
+
+تینوں ڈیفالٹ میں `127.0.0.1` پر سنتے ہیں۔ ان میں سے کسی کو بھی براہِ راست پبلک انٹرنیٹ پر مت کھولیں: لوپ بیک سے باہر بائنڈ (bind) کرنے کے لیے سائن اِن پرووائیڈر لازمی ہے — `hermes webapp register` (Nous Portal OAuth) یا `hermes webapp password` (صارف نام اور پاس ورڈ، جو `config.yaml` میں `dashboard.basic_auth` کے تحت صرف ہیش کی صورت میں محفوظ ہوتا ہے) — اور ریموٹ رسائی کے لیے ریورس پروکسی یا ٹنل ہی تجویز کیا جاتا ہے۔
+
+مزید دیکھیں: [ڈیسک ٹاپ ورک اسپیس براؤزر میں استعمال کریں](https://hermes-agent.nousresearch.com/docs/user-guide/desktop#use-the-desktop-workspace-from-a-browser)، [Webapp تصدیق (Authentication)](https://hermes-agent.nousresearch.com/docs/user-guide/features/webapp-auth)، اور [Web ڈیش بورڈ (deprecated)](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard)۔
+
+---
+
 ## دستاویزات (Documentation)
 
 تمام دستاویزات **[hermes-agent.nousresearch.com/docs](https://hermes-agent.nousresearch.com/docs/)** پر موجود ہیں:

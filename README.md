@@ -161,6 +161,32 @@ For the full command lists, see the [CLI guide](https://hermes-agent.nousresearc
 
 ---
 
+## Web UI
+
+Hermes also has browser surfaces. Three commands cover them, and they are not interchangeable:
+
+| Surface                     | Command           | What it is                                                                                     |
+| --------------------------- | ----------------- | ---------------------------------------------------------------------------------------------- |
+| Webapp (Desktop workspace)  | `hermes webapp`   | The Hermes Desktop workspace served to a browser by the gateway. Replaces the dashboard below. |
+| Web dashboard (deprecated)  | `hermes dashboard` | Legacy browser UI for managing config, API keys, and sessions.                                |
+| Headless backend            | `hermes serve`    | JSON-RPC/WebSocket backend for Hermes Desktop and remote clients. Serves no browser UI.        |
+
+```bash
+hermes webapp      # open the Desktop workspace in a browser (gateway at http://127.0.0.1:9120)
+hermes serve       # headless backend on 127.0.0.1:9119
+hermes dashboard   # legacy dashboard on 127.0.0.1:9119 (deprecated)
+```
+
+- **`hermes webapp`** serves the workspace when `webapp.enabled: true` is set in `config.yaml` (the command turns that on when it is off), builds the bundle when needed, starts the gateway — restarting it once if it was already running — and opens a one-use sign-in link. `--host` and `--port` are saved as `webapp.host` and `webapp.port` (defaults: `127.0.0.1` and `9120`).
+- **`hermes dashboard`** is deprecated: the Webapp and Hermes Desktop replace it. It still manages config, API keys, and sessions, and keeps its `register` and `password` subcommands.
+- **`hermes serve`** runs the backend headless for Hermes Desktop and remote clients. It never opens a browser UI; `--host` and `--port` default to `127.0.0.1` and `9119`.
+
+All three listen on `127.0.0.1` by default. Don't expose any of them directly to the public internet: a bind beyond loopback requires a sign-in provider — `hermes webapp register` (Nous Portal OAuth) or `hermes webapp password` (username and password, stored as a hash under `dashboard.basic_auth` in `config.yaml`) — and a reverse proxy or tunnel is still the recommended path for remote access.
+
+See [Use the Desktop workspace from a browser](https://hermes-agent.nousresearch.com/docs/user-guide/desktop#use-the-desktop-workspace-from-a-browser), [Webapp Authentication](https://hermes-agent.nousresearch.com/docs/user-guide/features/webapp-auth), and [Web Dashboard (Deprecated)](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard).
+
+---
+
 ## Documentation
 
 All documentation lives at **[hermes-agent.nousresearch.com/docs](https://hermes-agent.nousresearch.com/docs/)**:
