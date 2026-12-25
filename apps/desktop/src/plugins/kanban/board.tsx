@@ -3,10 +3,13 @@
  * the workspace pane or a split route tile. The desktop port of the dashboard
  * board: one compact header row (count, board switcher, filter kebab, search,
  * settings, new task — on the full page the switcher is projected into the
- * page header instead, see WorkspacePageHeaderControl), columns in
- * BOARD_COLUMNS order, drag-to-move (optimistic, workflow-checked),
- * primary-modifier-click multi-select with a floating bulk bar, right-click
- * actions, and the detail drawer. Dispatch nudges ride every write (see api.ts).
+ * page header instead, see WorkspacePageHeaderControl), one full-width ROW per
+ * status in BOARD_COLUMNS order — every card of a status shares that status's
+ * colour (COLUMN_META tone) and sits on the same row, side by side, instead of
+ * being stacked down a narrow column — drag-to-move (optimistic,
+ * workflow-checked), primary-modifier-click multi-select with a floating bulk
+ * bar, right-click actions, and the detail drawer. Dispatch nudges ride every
+ * write (see api.ts).
  */
 
 import {
@@ -279,7 +282,7 @@ function Card({
       <ContextMenuTrigger asChild>
         <div
           className={cn(
-            'group relative flex cursor-grab flex-col gap-2 rounded-md border border-(--ui-stroke-tertiary) border-l-2 bg-(--ui-bg-elevated) p-2.5',
+            'group relative flex h-full cursor-grab flex-col gap-2 rounded-md border border-(--ui-stroke-tertiary) border-l-2 bg-(--ui-bg-elevated) p-2.5',
             // Hover matches the provider-picker rows: a quiet primary fill;
             // selected = the theme's focus color (same as a focused input).
             'transition-colors hover:bg-primary/[0.06] active:cursor-grabbing',
@@ -426,31 +429,48 @@ function Column({
 
   const wash = over && !locked ? 'bg-(--ui-bg-quinary)' : 'bg-[color-mix(in_srgb,var(--ui-bg-quinary)_50%,transparent)]'
 
-  // Collapsed = a thin vertical rail: dot, sideways label, count. Still a live
-  // drop target (drop straight onto the rail); click expands. The dot sits in
-  // the same h-5 header row as an expanded lane's, so dots align across the
-  // board regardless of collapse state.
+  // A status ROW can hold more cards than fit the viewport width, so each row
+  // owns its own horizontal scrub surface (the board scrolls vertically now).
+  const stripRef = useRef<HTMLDivElement>(null)
+  const { grabbing, onMouseDown } = useGrabScroll(stripRef)
+
+  const cell = (task: KanbanTask) => (
+    <div className="w-64 shrink-0" data-kanban-card-cell={task.status} key={task.id}>
+      <Card
+        columns={columns}
+        onDelete={onDelete}
+        onMove={onMove}
+        onOpen={onOpen}
+        onToggleSelect={onToggleSelect}
+        selected={selected.has(task.id)}
+        task={task}
+        tenants={tenants}
+      />
+    </div>
+  )
+
+  // Collapsed = a slim header bar: dot, label, count, expand chevron. Still a
+  // live drop target (drop straight onto the bar); click expands.
   if (collapsed) {
     return (
       <button
         {...dragHandlers}
         aria-label={k.expand(label)}
         className={cn(
-          'flex h-full w-8 shrink-0 flex-col items-center gap-1.5 rounded-lg p-2 transition-colors hover:bg-(--ui-bg-quinary)',
+          'flex w-full shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-left transition-colors hover:bg-(--ui-bg-quinary)',
           wash
         )}
+        data-collapsed="true"
+        data-kanban-lane={column.name}
         onClick={onToggle}
         type="button"
       >
-        <span className="grid h-5 shrink-0 place-items-center">
-          <span className="size-1.5 rounded-full" style={{ backgroundColor: meta.tone }} />
-        </span>
-        <span className="text-[0.6875rem] font-medium uppercase tracking-wide text-(--ui-text-tertiary) [writing-mode:vertical-rl]">
-          {label}
-        </span>
+        <span className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: meta.tone }} />
+        <span className="text-[0.6875rem] font-medium uppercase tracking-wide text-(--ui-text-tertiary)">{label}</span>
         {column.tasks.length > 0 && (
           <span className="text-[0.625rem] tabular-nums text-(--ui-text-quaternary)">{column.tasks.length}</span>
         )}
+        <Codicon className="ml-auto text-(--ui-text-tertiary)" name="chevron-right" size="0.75rem" />
       </button>
     )
   }
@@ -458,7 +478,9 @@ function Column({
   return (
     <div
       {...dragHandlers}
-      className={cn('group/col flex h-full w-64 shrink-0 flex-col rounded-lg p-2 transition-colors', wash)}
+      className={cn('group/col flex w-full shrink-0 flex-col rounded-lg p-2 transition-colors', wash)}
+      data-kanban-lane={column.name}
+      data-kanban-tone={meta.tone}
     >
       <header className="mb-1.5 flex h-5 items-center gap-1.5 px-1">
         <span className="size-1.5 rounded-full" style={{ backgroundColor: meta.tone }} />
@@ -474,53 +496,38 @@ function Column({
           onClick={onToggle}
           type="button"
         >
-          <Codicon name="chevron-left" size="0.75rem" />
+          <Codicon name="chevron-down" size="0.75rem" />
         </button>
       </header>
-      <div className="relative flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
+      {/* One row per status colour: cards of this status sit side by side. */}
+      <div
+        className={cn(
+          'relative flex min-h-10 flex-row items-stretch gap-2 overflow-x-auto pb-1',
+          grabbing && 'cursor-grabbing'
+        )}
+        data-kanban-lane-cards={column.name}
+        onMouseDown={onMouseDown}
+        ref={stripRef}
+      >
         {lanes
           ? lanes.map(([assignee, tasks]) => (
-              <div className="flex flex-col gap-2" key={assignee}>
-                <div className="flex items-center gap-1.5 px-1 pt-1 text-[0.625rem] text-(--ui-text-quaternary)">
+              <div className="flex shrink-0 flex-col gap-1" key={assignee} data-kanban-assignee-lane={assignee}>
+                <div className="flex items-center gap-1.5 px-1 text-[0.625rem] text-(--ui-text-quaternary)">
                   {assignee !== UNASSIGNED_LANE && <Avatar name={assignee} size="0.875rem" />}
                   {assignee}
                   <span className="tabular-nums">{tasks.length}</span>
                 </div>
-                {tasks.map(task => (
-                  <Card
-                    columns={columns}
-                    key={task.id}
-                    onDelete={onDelete}
-                    onMove={onMove}
-                    onOpen={onOpen}
-                    onToggleSelect={onToggleSelect}
-                    selected={selected.has(task.id)}
-                    task={task}
-                    tenants={tenants}
-                  />
-                ))}
+                <div className="flex flex-1 flex-row items-stretch gap-2">{tasks.map(cell)}</div>
               </div>
             ))
-          : column.tasks.map(task => (
-              <Card
-                columns={columns}
-                key={task.id}
-                onDelete={onDelete}
-                onMove={onMove}
-                onOpen={onOpen}
-                onToggleSelect={onToggleSelect}
-                selected={selected.has(task.id)}
-                task={task}
-                tenants={tenants}
-              />
-            ))}
+          : column.tasks.map(cell)}
         {/* Jira-style lane add — dashed, faded in on lane hover. Opacity (not
             display) so it always holds its slot and never thrashes layout.
             Locked lanes get none: you can't create into a system state. */}
         {!locked && (
           <button
             aria-label={k.newTaskIn(label)}
-            className="flex shrink-0 items-center justify-center rounded-md border border-dashed border-(--ui-stroke-secondary) py-1.5 text-(--ui-text-tertiary) opacity-0 transition-[opacity,color,border-color] group-hover/col:opacity-100 hover:border-(--ui-text-quaternary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:opacity-100"
+            className="flex w-16 shrink-0 items-center justify-center rounded-md border border-dashed border-(--ui-stroke-secondary) text-(--ui-text-tertiary) opacity-0 transition-[opacity,color,border-color] group-hover/col:opacity-100 hover:border-(--ui-text-quaternary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:opacity-100"
             onClick={() => onAdd(column.name)}
             type="button"
           >
@@ -1271,11 +1278,7 @@ export function KanbanBoardPage() {
 
   const errorMessage = error ? errText(error) : null
 
-  // Grab-to-scrub the lane strip (shared primitive, same as the dashboard's pan).
-  const lanesRef = useRef<HTMLDivElement>(null)
-  const { grabbing, onMouseDown } = useGrabScroll(lanesRef)
-
-  // Lane collapse: auto (empty → rail) unless the user overrode it. The map
+  // Lane collapse: auto (empty → bar) unless the user overrode it. The map
   // stores only deviations from auto, so it stays tiny and self-heals. On a
   // board with no work at all, auto is disabled — a wall of rails teaches
   // nothing, so a fresh board shows its full structure instead.
@@ -1409,9 +1412,8 @@ export function KanbanBoardPage() {
         </div>
       ) : (
         <div
-          className={cn('flex flex-1 gap-2 overflow-x-auto px-4 pt-1 pb-3', grabbing && 'cursor-grabbing')}
-          onMouseDown={onMouseDown}
-          ref={lanesRef}
+          className="flex flex-1 flex-col gap-2 overflow-y-auto overflow-x-hidden px-4 pt-1 pb-3"
+          data-kanban-lanes="rows"
         >
           {filtered.columns.map(col => {
             const auto = boardHasWork && col.tasks.length === 0
